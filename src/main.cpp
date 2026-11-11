@@ -3,6 +3,7 @@
 #include <iostream>
 #include <optional>
 
+#include <deque>
 #include <list>
 #include <string>
 #include <cstdlib>
@@ -726,8 +727,24 @@ static void write_loop(FrameWriterParams params)
 #endif
 
     std::optional<uint64_t> first_frame_ts;
+    std::optional<uint64_t> last_sync_ts;
 
     encode_last_time_ms.store(get_current_msec());
+
+    /* VAAPI may still be reading a dmabuf after send_frame returns.
+     * Hold that many buffers before capture may draw into them again. */
+    int encoder_hold = 1;
+    {
+        auto async_it = params.codec_options.find("async_depth");
+        if (async_it != params.codec_options.end()) {
+            try {
+                encoder_hold = std::max(1, std::stoi(async_it->second));
+            } catch (const std::exception&) {
+                encoder_hold = 1;
+            }
+        }
+    }
+    std::deque<wf_buffer*> encoder_inflight;
 
     while(!exit_main_loop)
     {
@@ -757,6 +774,7 @@ static void write_loop(FrameWriterParams params)
         }
 
         auto buffer = &buffers.encode();
+        buffer->encoding.store(true);
 
         frame_writer_pending_mutex.lock();
         frame_writer_mutex.lock();
@@ -816,12 +834,27 @@ static void write_loop(FrameWriterParams params)
                 }
             }
 #endif
+        } else {
+            /* Bitrate/QP file changed: reopen the encoder in this process.
+             * Do not exit. Audio and the presentation clock stay up. */
+            frame_writer->poll_rate_file();
         }
 
         bool drop = false;
         uint64_t sync_timestamp = 0;
         if (first_frame_ts.has_value()) {
-            sync_timestamp = buffer->base_usec - first_frame_ts.value();
+            /* Pool reuse can hand us an older frame after a newer one.
+             * FFmpeg rejects that DTS and the rest of the GOP is discarded. */
+            if (buffer->base_usec < first_frame_ts.value()) {
+                drop = true;
+            } else {
+                sync_timestamp = buffer->base_usec - first_frame_ts.value();
+                if (last_sync_ts.has_value() && sync_timestamp <= last_sync_ts.value()) {
+                    std::cerr << "dropping non-monotonic frame ts=" << sync_timestamp
+                              << " last=" << last_sync_ts.value() << std::endl;
+                    drop = true;
+                }
+            }
 #ifdef HAVE_AUDIO
         } else if (pr) {
             if (!pr->get_time_base() || pr->get_time_base() > buffer->base_usec) {
@@ -849,6 +882,7 @@ static void write_loop(FrameWriterParams params)
                         std::cerr << "Failed to map bo; dropping frame"
                                   << std::endl;
                         frame_writer_mutex.unlock();
+                        buffer->encoding.store(false);
                         buffers.next_encode();
                         continue;
                     }
@@ -878,12 +912,24 @@ static void write_loop(FrameWriterParams params)
             /* Keep capture alive: drop this frame and continue encoding. */
             std::cerr << "encode frame failed; dropping and continuing"
                       << std::endl;
+            buffer->encoding.store(false);
             buffers.next_encode();
             encode_last_time_ms.store(get_current_msec());
             continue;
         }
 
-        buffers.next_encode();
+        if (!drop) {
+            last_sync_ts = sync_timestamp;
+            buffers.retire_for_encode();
+            encoder_inflight.push_back(buffer);
+            while (static_cast<int>(encoder_inflight.size()) > encoder_hold) {
+                buffers.release_capture(encoder_inflight.front());
+                encoder_inflight.pop_front();
+            }
+        } else {
+            buffer->encoding.store(false);
+            buffers.next_encode();
+        }
         encode_last_time_ms.store(get_current_msec());
     }
     std::lock_guard<std::mutex> lock(frame_writer_mutex);
@@ -1283,51 +1329,38 @@ void request_next_frame(bool reallocate)
     uint64_t elapsed = get_current_msec() - capture_last_time;
     uint64_t ms = 1000 / framerate;
 
-    // Wait for a free buffer, framerate pace, and soft encode backpressure.
-    // When pending is near the pool cap, pause capture so a slow/stalled
-    // stdout consumer (e.g. ffmpeg VAAPI pipe) does not storm bufs_size.
-    // If encode stays idle too long while pending is high, break out so the
-    // session can fail/recover (FluxCast VIDEO_STALL) instead of wedging
-    // forever — that was the ~30–40s Miracast black-TV freeze.
-    bool backpressure_logged = false;
-    uint64_t drain_wait_started = 0;
+    // Pace capture at the frame interval and wait for a free slot.
+    // Do not stop the capture thread when the encode queue is deep.
+    // That pause let the GPU clock fall, and the following stretch
+    // ran at ~14 fps for many seconds. A full pool still drops the
+    // oldest picture inside next_capture.
     while (!exit_main_loop)
     {
         elapsed = get_current_msec() - capture_last_time;
-        size_t pending = buffers.pending();
         bool need_slot = buffers.capture().ready_capture() != true;
         bool need_pace = elapsed < ms;
-        bool need_drain = pending >= BUFFER_POOL_HIGH_WATER;
-        if (!need_slot && !need_pace && !need_drain)
+        if (!need_slot && !need_pace)
         {
             break;
         }
-        if (need_drain)
+        if (need_slot)
         {
             uint64_t enc_age = get_current_msec() - encode_last_time_ms.load();
-            if (!backpressure_logged)
-            {
-                std::cerr << "capture pause: encode backlog pending=" << pending
-                          << " (high_water=" << BUFFER_POOL_HIGH_WATER
-                          << ", encode_idle_ms=" << enc_age << ")"
-                          << std::endl;
-                backpressure_logged = true;
-                drain_wait_started = get_current_msec();
-            }
-            // Encode thread wedged / stdout blocked — don't sleep forever.
-            if (enc_age > 2000 ||
-                (drain_wait_started &&
-                 get_current_msec() - drain_wait_started > 2500))
+            if (enc_age > 2000)
             {
                 std::cerr << "capture pause timeout: encode_idle_ms=" << enc_age
-                          << " pending=" << pending
+                          << " pending=" << buffers.pending()
                           << " — aborting capture wait for recovery"
                           << std::endl;
                 exit_main_loop = true;
                 break;
             }
         }
-        std::this_thread::sleep_for(std::chrono::microseconds(idle_time));
+        if (dispatch_wayland_timeout_ms(2) < 0)
+        {
+            exit_main_loop = true;
+            break;
+        }
     }
 
     if (exit_main_loop)
@@ -1802,10 +1835,14 @@ int main(int argc, char *argv[])
             fprintf(stderr, "selected region %d,%d %dx%d\n", selected_region.x, selected_region.y, selected_region.width, selected_region.height);
         }
         {
-            uint32_t icc_opts = EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS;
-            const char *no_paint = getenv("WF_RECORDER_NO_PAINT_CURSORS");
-            if (no_paint && no_paint[0] && no_paint[0] != '0')
-                icc_opts = 0;
+            /* Software cursors are already in the monitor mirror texture.
+             * PAINT_CURSORS draws a second cursor at the current pointer
+             * position, so moving the mouse smears two cursors. Opt in
+             * only when the compositor is using a hardware cursor plane. */
+            uint32_t icc_opts = 0;
+            const char *paint = getenv("WF_RECORDER_PAINT_CURSORS");
+            if (paint && paint[0] && paint[0] != '0')
+                icc_opts = EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS;
             recording_session = ext_image_copy_capture_manager_v1_create_session(
                 copy_capture_manager, copy_capture_source, icc_opts);
         }

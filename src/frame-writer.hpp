@@ -128,10 +128,17 @@ class FrameWriter
 #endif
     void finish_frame(AVCodecContext *enc_ctx, AVPacket& pkt);
     bool push_frame(AVFrame *frame, int64_t usec);
+    bool reopen_encoder_for_rate();
+    int64_t rate_file_mtime_ = 0;
+    int64_t rate_file_size_ = -1;
+    bool force_idr_ = false;
 
   public:
     FrameWriter(const FrameWriterParams& params);
     void recreate_encoder();
+    /* Re-read WF_RECORDER_RATE_FILE and reopen the encoder when b/maxrate/QP
+     * change. The process, audio, and presentation timestamps stay up. */
+    void poll_rate_file();
     bool add_frame(int width, int height, const uint8_t* pixels, int64_t usec, bool y_invert);
     bool add_frame(struct gbm_bo *bo, int64_t usec, bool y_invert);
     bool add_frame3(struct gbm_bo *bo, int64_t usec, bool y_invert);

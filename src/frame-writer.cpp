@@ -5,6 +5,10 @@
 
 #include <iostream>
 #include "frame-writer.hpp"
+
+#include <cstdlib>
+#include <fstream>
+#include <sys/stat.h>
 #include <libavfilter/version.h>
 #include <algorithm>
 #include <climits>
@@ -1005,7 +1009,10 @@ bool FrameWriter::push_frame(AVFrame *frame, int64_t usec)
             return false;
         }
 
-        filtered_frame->pict_type = AV_PICTURE_TYPE_NONE;
+        filtered_frame->pict_type = force_idr_ ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+        if (force_idr_) {
+            force_idr_ = false;
+        }
 
         // So we have a frame. Encode it!
         AVPacket *pkt = av_packet_alloc();
@@ -1030,6 +1037,194 @@ void FrameWriter::recreate_encoder()
 {
     fini_video_stream();
     init_video_stream();
+}
+
+bool FrameWriter::reopen_encoder_for_rate()
+{
+    if (!videoCodecCtx || !codec) {
+        return false;
+    }
+    const int w = videoCodecCtx->width;
+    const int h = videoCodecCtx->height;
+    const AVPixelFormat pix = videoCodecCtx->pix_fmt;
+    const AVRational tb = videoCodecCtx->time_base;
+    const AVRational fr = videoCodecCtx->framerate;
+    const AVRational sar = videoCodecCtx->sample_aspect_ratio;
+
+    AVPacket *flush_pkt = av_packet_alloc();
+    if (flush_pkt) {
+        flush_pkt->data = NULL;
+        flush_pkt->size = 0;
+        encode(videoCodecCtx, NULL, flush_pkt);
+        av_packet_free(&flush_pkt);
+    }
+    avcodec_free_context(&videoCodecCtx);
+    if (options) {
+        av_dict_free(&options);
+    }
+    options = NULL;
+
+    videoCodecCtx = avcodec_alloc_context3(codec);
+    if (!videoCodecCtx) {
+        std::cerr << "rate reopen: failed to allocate codec context" << std::endl;
+        return false;
+    }
+    videoCodecCtx->width = w;
+    videoCodecCtx->height = h;
+    videoCodecCtx->pix_fmt = pix;
+    videoCodecCtx->time_base = tb.den ? tb : US_RATIONAL;
+    videoCodecCtx->framerate = fr.num ? fr : AVRational{params.framerate ? params.framerate : 60, 1};
+    videoCodecCtx->sample_aspect_ratio = sar;
+    if (params.bframes != -1) {
+        videoCodecCtx->max_b_frames = params.bframes;
+    }
+
+    auto opt_or = [this](std::initializer_list<const char *> keys) -> std::string {
+        for (const char *key : keys) {
+            auto it = params.codec_options.find(key);
+            if (it != params.codec_options.end() && !it->second.empty())
+                return it->second;
+        }
+        return {};
+    };
+    const int64_t bit_rate = parse_bitrate_bits(opt_or({"b", "bit_rate", "bitrate"}));
+    const int64_t max_rate = parse_bitrate_bits(opt_or({"maxrate", "rc_max_rate"}));
+    const int64_t min_rate = parse_bitrate_bits(opt_or({"minrate", "rc_min_rate"}));
+    const int64_t buf_size = parse_bitrate_bits(opt_or({"bufsize", "rc_buffer_size"}));
+    if (bit_rate > 0) {
+        videoCodecCtx->bit_rate = bit_rate;
+    }
+    if (max_rate > 0) {
+        videoCodecCtx->rc_max_rate = max_rate;
+    } else if (bit_rate > 0) {
+        videoCodecCtx->rc_max_rate = bit_rate;
+    }
+    if (min_rate > 0) {
+        videoCodecCtx->rc_min_rate = min_rate;
+    }
+    if (buf_size > 0) {
+        videoCodecCtx->rc_buffer_size = static_cast<int>(std::min<int64_t>(buf_size, INT_MAX));
+    }
+    int gop = parse_gop_frames(opt_or({"gop_size", "g"}));
+    if (gop <= 0) {
+        gop = 60;
+    }
+    videoCodecCtx->gop_size = gop;
+    int keyint = parse_gop_frames(opt_or({"keyint_min"}));
+    videoCodecCtx->keyint_min = keyint > 0 ? keyint : gop;
+    if (hw_frame_context) {
+        videoCodecCtx->hw_frames_ctx = av_buffer_ref(hw_frame_context);
+    }
+    if (fmtCtx && fmtCtx->oformat && (fmtCtx->oformat->flags & AVFMT_GLOBALHEADER)) {
+        videoCodecCtx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+    }
+    load_codec_options(&options);
+    if (!av_dict_get(options, "async_depth", NULL, 0)) {
+        av_dict_set_int(&options, "async_depth", 1, 0);
+    }
+    videoCodecCtx->thread_type = FF_THREAD_FRAME;
+
+    int ret = avcodec_open2(videoCodecCtx, codec, &options);
+    if (ret < 0) {
+        std::cerr << "rate reopen: avcodec_open2 failed: " << averr(ret) << std::endl;
+        return false;
+    }
+    if (videoStream) {
+        ret = avcodec_parameters_from_context(videoStream->codecpar, videoCodecCtx);
+        if (ret < 0) {
+            std::cerr << "rate reopen: codec parameters failed: " << averr(ret) << std::endl;
+            return false;
+        }
+    }
+    force_idr_ = true;
+    std::cerr << "in-place rate control applied b=" << bit_rate
+              << " maxrate=" << videoCodecCtx->rc_max_rate
+              << " minrate=" << videoCodecCtx->rc_min_rate
+              << std::endl;
+    return true;
+}
+
+void FrameWriter::poll_rate_file()
+{
+    const char *path = std::getenv("WF_RECORDER_RATE_FILE");
+    if (!path || !path[0]) {
+        return;
+    }
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        return;
+    }
+    if (st.st_mtime == rate_file_mtime_ && (int64_t)st.st_size == rate_file_size_) {
+        return;
+    }
+    std::ifstream in(path);
+    if (!in) {
+        rate_file_mtime_ = st.st_mtime;
+        rate_file_size_ = st.st_size;
+        return;
+    }
+    std::map<std::string, std::string> updates;
+    std::string line;
+    while (std::getline(in, line)) {
+        auto hash = line.find('#');
+        if (hash != std::string::npos) {
+            line.erase(hash);
+        }
+        auto eq = line.find('=');
+        if (eq == std::string::npos) {
+            continue;
+        }
+        std::string key = line.substr(0, eq);
+        std::string value = line.substr(eq + 1);
+        auto trim = [](std::string &s) {
+            while (!s.empty() && (s.back() == ' ' || s.back() == '\r' || s.back() == '\t')) {
+                s.pop_back();
+            }
+            size_t i = 0;
+            while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) {
+                ++i;
+            }
+            if (i) {
+                s.erase(0, i);
+            }
+        };
+        trim(key);
+        trim(value);
+        if (key.empty() || value.empty()) {
+            continue;
+        }
+        if (key != "b" && key != "maxrate" && key != "minrate" &&
+            key != "bufsize" && key != "qmin" && key != "qmax") {
+            continue;
+        }
+        updates[key] = value;
+    }
+    rate_file_mtime_ = st.st_mtime;
+    rate_file_size_ = st.st_size;
+    if (updates.empty()) {
+        return;
+    }
+    bool changed = false;
+    for (const auto &item : updates) {
+        auto it = params.codec_options.find(item.first);
+        if (it == params.codec_options.end() || it->second != item.second) {
+            changed = true;
+            break;
+        }
+    }
+    if (!changed) {
+        return;
+    }
+    for (const auto &item : updates) {
+        params.codec_options[item.first] = item.second;
+    }
+    std::cerr << "rate file changed; reopening encoder without leaving the process"
+              << std::endl;
+    if (!reopen_encoder_for_rate()) {
+        std::cerr << "rate reopen failed; capture cannot continue this encoder"
+                  << std::endl;
+        std::exit(1);
+    }
 }
 
 bool FrameWriter::add_frame(int width, int height, const uint8_t* pixels, int64_t usec, bool y_invert)

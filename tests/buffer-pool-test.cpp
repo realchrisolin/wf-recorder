@@ -162,6 +162,23 @@ static void test_concurrent_capture_encode()
     EXPECT(pool.size() <= MAX_FRAME_FAILURES);
 }
 
+/* Drop oldest queued frames down to one so capture does not burst. */
+static void test_drop_stale_keeps_one()
+{
+    buffer_pool<buffer_pool_buf, MAX_FRAME_FAILURES> pool;
+    for (int i = 0; i < 8; ++i) {
+        pool.next_capture();
+    }
+    size_t before = pool.pending();
+    EXPECT(before > 1);
+    size_t dropped = pool.drop_stale_pending(1);
+    EXPECT(dropped == before - 1);
+    EXPECT(pool.pending() == 1);
+    EXPECT(pool.encode().ready_encode() == true);
+    pool.next_encode();
+    EXPECT(pool.pending() == 0);
+}
+
 /* Full pool with encode_idx == capture_idx path must not abort. */
 static void test_full_same_index_path()
 {
@@ -187,6 +204,7 @@ int main()
     test_drop_oldest_when_full();
     test_capture_encode_handshake();
     test_pending_counts_backlog();
+    test_drop_stale_keeps_one();
     test_concurrent_capture_encode();
     test_full_same_index_path();
 
