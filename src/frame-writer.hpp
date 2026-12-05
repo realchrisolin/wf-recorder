@@ -5,6 +5,7 @@
 #define FRAME_WRITER
 
 #include <stdint.h>
+#include <functional>
 #include <string>
 #include <vector>
 #include <thread>
@@ -140,8 +141,10 @@ class FrameWriter
      * change. The process, audio, and presentation timestamps stay up. */
     void poll_rate_file();
     bool add_frame(int width, int height, const uint8_t* pixels, int64_t usec, bool y_invert);
-    bool add_frame(struct gbm_bo *bo, int64_t usec, bool y_invert);
-    bool add_frame3(struct gbm_bo *bo, int64_t usec, bool y_invert);
+    /* on_release runs when FFmpeg drops the frame, which is when VAAPI
+     * has finished reading the dmabuf. It may run on the encoder thread. */
+    bool add_frame(struct gbm_bo *bo, int64_t usec, bool y_invert, std::function<void()> on_release = {});
+    bool add_frame3(struct gbm_bo *bo, int64_t usec, bool y_invert, std::function<void()> on_release = {});
 
 #ifdef HAVE_AUDIO
     /* Buffer must have size get_audio_buffer_size() */

@@ -197,9 +197,8 @@ public:
         return *bufs[encode_idx];
     }
 
-    /* Hand this frame to the encoder but do not let capture reuse the
-     * dmabuf yet. h264_vaapi async_depth keeps that many input surfaces
-     * in flight; drawing the next desktop into one of them tears video. */
+    /* Advance to the next encode slot and keep this dmabuf out of capture
+     * until release_capture(). That runs when FFmpeg unrefs the frame. */
     T& retire_for_encode()
     {
         std::lock_guard<std::mutex> lock(mutex);
@@ -214,6 +213,8 @@ public:
     void release_capture(T* buf)
     {
         std::lock_guard<std::mutex> lock(mutex);
+        if (!buf)
+            return;
         buf->encoding = false;
         buf->available = false;
         buf->released = true;

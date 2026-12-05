@@ -870,6 +870,7 @@ static void write_loop(FrameWriterParams params)
         }
 
         bool do_cont = false;
+        bool held_until_unref = false;
 
         if (!drop) {
             if (use_dmabuf) {
@@ -890,7 +891,14 @@ static void write_loop(FrameWriterParams params)
                         sync_timestamp, buffer->y_invert);
                     gbm_bo_unmap(buffer->bo, map_data);
                 } else {
-                    do_cont = frame_writer->add_frame(buffer->bo, sync_timestamp, buffer->y_invert);
+                    /* Hold the wl_buffer until VAAPI unrefs this frame.
+                     * retire first so a synchronous unref cannot be
+                     * undone by a later hold. */
+                    buffers.retire_for_encode();
+                    held_until_unref = true;
+                    do_cont = frame_writer->add_frame(buffer->bo, sync_timestamp, buffer->y_invert, [buffer]() {
+                        buffers.release_capture(buffer);
+                    });
                 }
             } else if (params.codec.find("libx264") != std::string::npos)
             {
@@ -912,19 +920,25 @@ static void write_loop(FrameWriterParams params)
             /* Keep capture alive: drop this frame and continue encoding. */
             std::cerr << "encode frame failed; dropping and continuing"
                       << std::endl;
-            buffer->encoding.store(false);
-            buffers.next_encode();
+            if (held_until_unref)
+                buffers.release_capture(buffer);
+            else {
+                buffer->encoding.store(false);
+                buffers.next_encode();
+            }
             encode_last_time_ms.store(get_current_msec());
             continue;
         }
 
         if (!drop) {
             last_sync_ts = sync_timestamp;
-            buffers.retire_for_encode();
-            encoder_inflight.push_back(buffer);
-            while (static_cast<int>(encoder_inflight.size()) > encoder_hold) {
-                buffers.release_capture(encoder_inflight.front());
-                encoder_inflight.pop_front();
+            if (!held_until_unref) {
+                buffers.retire_for_encode();
+                encoder_inflight.push_back(buffer);
+                while (static_cast<int>(encoder_inflight.size()) > encoder_hold) {
+                    buffers.release_capture(encoder_inflight.front());
+                    encoder_inflight.pop_front();
+                }
             }
         } else {
             buffer->encoding.store(false);
@@ -1338,8 +1352,11 @@ void request_next_frame(bool reallocate)
     {
         elapsed = get_current_msec() - capture_last_time;
         bool need_slot = buffers.capture().ready_capture() != true;
-        bool need_pace = elapsed < ms;
-        if (!need_slot && !need_pace)
+        // One request per completed present. The compositor's frame
+        // callback is the clock. A timer here samples between presents.
+        (void)elapsed;
+        (void)ms;
+        if (!need_slot)
         {
             break;
         }

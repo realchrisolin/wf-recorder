@@ -84,3 +84,5 @@ To use GPU encoding, use a VAAPI codec (for ex. `h264_vaapi`) and specify a GPU 
 wf-recorder -f test-vaapi.mkv -c h264_vaapi -d /dev/dri/renderD128
 ```
 Some drivers report support for rgb0 data for vaapi input but really only support yuv planar formats. In this case, use the `-x yuv420p` or `--pixel-format yuv420p` option in addition to the vaapi options to convert the data to yuv planar data before sending it to the GPU.
+
+DMA-BUF capture keeps each input surface until FFmpeg drops the frame, which is when VAAPI has finished reading it. `h264_vaapi` `async_depth` can still be using that surface after `send_frame` returns, so a fixed count of in-flight frames is not the release. The next frame is requested from the compositor's frame callback. A timer between those callbacks samples a buffer the compositor has not presented yet. If the encode-rate file changes and the encoder fails to reopen, the process stays up and keeps the current encoder.

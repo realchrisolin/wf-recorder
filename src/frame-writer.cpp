@@ -1221,9 +1221,8 @@ void FrameWriter::poll_rate_file()
     std::cerr << "rate file changed; reopening encoder without leaving the process"
               << std::endl;
     if (!reopen_encoder_for_rate()) {
-        std::cerr << "rate reopen failed; capture cannot continue this encoder"
+        std::cerr << "rate reopen failed; keeping the capture process up"
                   << std::endl;
-        std::exit(1);
     }
 }
 
@@ -1260,7 +1259,7 @@ bool FrameWriter::add_frame(int width, int height, const uint8_t* pixels, int64_
     return push_frame(frame, usec);
 }
 
-bool FrameWriter::add_frame(struct gbm_bo *bo, int64_t usec, bool y_invert)
+bool FrameWriter::add_frame(struct gbm_bo *bo, int64_t usec, bool y_invert, std::function<void()> on_release)
 {
     int width = gbm_bo_get_width(bo);
     int height = gbm_bo_get_height(bo);
@@ -1284,10 +1283,10 @@ bool FrameWriter::add_frame(struct gbm_bo *bo, int64_t usec, bool y_invert)
         recreate_encoder();
     }
 
-    return add_frame3(bo, usec, y_invert);
+    return add_frame3(bo, usec, y_invert, std::move(on_release));
 }
 
-bool FrameWriter::add_frame3(struct gbm_bo *bo, int64_t usec, bool y_invert)
+bool FrameWriter::add_frame3(struct gbm_bo *bo, int64_t usec, bool y_invert, std::function<void()> on_release)
 {
     if (y_invert)
     {
@@ -1349,6 +1348,21 @@ bool FrameWriter::add_frame3(struct gbm_bo *bo, int64_t usec, bool y_invert)
     }
 
     av_frame_ref(frame, mapped_frames[bo]);
+    if (on_release) {
+        auto* held = new std::function<void()>(std::move(on_release));
+        uint8_t* dummy = static_cast<uint8_t*>(av_malloc(1));
+        frame->opaque_ref = av_buffer_create(dummy, 1, [](void* opaque, uint8_t* data) {
+            auto* fn = static_cast<std::function<void()>*>(opaque);
+            if (fn && *fn)
+                (*fn)();
+            delete fn;
+            av_free(data);
+        }, held, 0);
+        if (!frame->opaque_ref) {
+            delete held;
+            av_free(dummy);
+        }
+    }
     return push_frame(frame, usec);
 }
 
